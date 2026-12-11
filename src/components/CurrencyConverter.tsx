@@ -1,6 +1,14 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import type { CurrenciesResponse, RatesResponse } from '../types/currency';
 import { THEMES, DEFAULT_THEME, type ThemeName, type ThemeClasses } from '../themes';
+import {
+  fetchCurrencies,
+  fetchRates,
+  getCachedCurrencies,
+  getCachedRates,
+  crossRate,
+  getCurrencySymbol,
+} from '../lib/rates';
 
 const POPULAR_PAIRS = [
   { from: 'MXN', to: 'USD' },
@@ -142,12 +150,14 @@ export default function CurrencyConverter() {
   const [currencies, setCurrencies] = useState<CurrenciesResponse | null>(null);
   const [rates, setRates] = useState<RatesResponse | null>(null);
 
-  const [amount, setAmount] = useState<string>('1.00');
+  const [amount, setAmount] = useState<string>('');
   const [fromCurrency, setFromCurrency] = useState('USD');
   const [toCurrency, setToCurrency] = useState('MXN');
 
-  const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  // True when showing cached rates because the latest refresh failed (e.g. offline).
+  const [stale, setStale] = useState(false);
+  const loadControllerRef = useRef<AbortController | null>(null);
   const [isSwapping, setIsSwapping] = useState(false);
 
   // ── Theme state ────────────────────────────────────────────────────────────
@@ -178,58 +188,53 @@ export default function CurrencyConverter() {
     return () => document.removeEventListener('pointerdown', onPointerDown);
   }, []);
 
-  // Fetch the list of currencies once on mount
-  // NOTE: Using the external API directly so this works in Capacitor (no Astro server).
-  useEffect(() => {
-    fetch('https://api.frankfurter.dev/v2/currencies')
-      .then((res) => {
-        if (!res.ok) throw new Error('Failed to fetch currencies');
-        return res.json();
-      })
-      .then((raw: { iso_code: string; name: string }[]) => {
-        // v2 returns an array; transform into { CODE: name } map
-        const map: CurrenciesResponse = {};
-        for (const currency of raw) {
-          map[currency.iso_code] = currency.name;
-        }
-        setCurrencies(map);
-      })
-      .catch((err) => {
-        setError(err.message);
-      });
-  }, []);
+  // Load currencies + rates. Rates are fetched ONCE against a fixed base and every
+  // pair is derived as a cross rate, so changing/swapping currencies never refetches.
+  // Cached data is shown immediately; the network is only hit when the cache is stale
+  // (or on an explicit retry). If the refresh fails but a cache exists, we keep working offline.
+  const loadData = useCallback((force = false) => {
+    loadControllerRef.current?.abort();
+    const controller = new AbortController();
+    loadControllerRef.current = controller;
+    const { signal } = controller;
 
-  // Fetch rates when the base currency changes
-  // NOTE: Using the external API directly so this works in Capacitor (no Astro server).
-  const fetchRates = useCallback((base: string) => {
-    setLoading(true);
+    const cachedCurrencies = getCachedCurrencies();
+    const cachedRates = getCachedRates();
+    if (cachedCurrencies) setCurrencies(cachedCurrencies.data);
+    if (cachedRates) setRates(cachedRates.data);
     setError(null);
-    fetch(`https://api.frankfurter.dev/v2/rates?base=${base}`)
-      .then((res) => {
-        if (!res.ok) throw new Error('Failed to fetch rates');
-        return res.json();
-      })
-      .then((raw: { date: string; base: string; quote: string; rate: number }[]) => {
-        // v2 returns an array of rows; normalize to { amount, base, date, rates: {} }
-        const rates: Record<string, number> = {};
-        let date = '';
-        for (const row of raw) {
-          rates[row.quote] = row.rate;
-          date = row.date;
-        }
-        const data: RatesResponse = { amount: 1, base, date, rates };
-        setRates(data);
-        setLoading(false);
-      })
-      .catch((err) => {
-        setError(err.message);
-        setLoading(false);
-      });
+
+    const needCurrencies = force || !cachedCurrencies?.fresh;
+    const needRates = force || !cachedRates?.fresh;
+    if (!needCurrencies && !needRates) {
+      setStale(false);
+      return;
+    }
+
+    Promise.allSettled([
+      needCurrencies ? fetchCurrencies(signal) : Promise.resolve(null),
+      needRates ? fetchRates(signal) : Promise.resolve(null),
+    ]).then(([cur, rts]) => {
+      if (signal.aborted) return;
+      if (cur.status === 'fulfilled' && cur.value) setCurrencies(cur.value);
+      if (rts.status === 'fulfilled' && rts.value) setRates(rts.value);
+
+      const haveCurrencies = (cur.status === 'fulfilled' && cur.value) || cachedCurrencies;
+      const haveRates = (rts.status === 'fulfilled' && rts.value) || cachedRates;
+      const anyFailed = cur.status === 'rejected' || rts.status === 'rejected';
+
+      if (!haveCurrencies || !haveRates) {
+        setError("Couldn't load exchange rates. Check your connection and try again.");
+      } else {
+        setStale(anyFailed);
+      }
+    });
   }, []);
 
   useEffect(() => {
-    fetchRates(fromCurrency);
-  }, [fromCurrency, fetchRates]);
+    loadData();
+    return () => loadControllerRef.current?.abort();
+  }, [loadData]);
 
   const handleSwap = () => {
     setIsSwapping(true);
@@ -257,8 +262,10 @@ export default function CurrencyConverter() {
 
   // Convert
   const parsedAmount = parseFloat(amount) || 0;
-  const rate = rates?.rates[toCurrency] || (fromCurrency === toCurrency ? 1 : 0);
-  const result = parsedAmount * rate;
+  const rate = rates ? crossRate(rates, fromCurrency, toCurrency) : null;
+  const result = rate === null ? null : parsedAmount * rate;
+  const fromSymbol = getCurrencySymbol(fromCurrency);
+  const toSymbol = getCurrencySymbol(toCurrency);
 
   return (
     <div
@@ -335,7 +342,7 @@ export default function CurrencyConverter() {
         <div className="bg-red-500/20 border border-red-500/50 rounded-xl p-4 text-center">
           <p className="text-red-200 text-sm mb-3">{error}</p>
           <button
-            onClick={() => fetchRates(fromCurrency)}
+            onClick={() => loadData(true)}
             className="px-4 py-2 bg-red-500/20 hover:bg-red-500/40 text-red-100 rounded-lg text-sm transition-colors"
           >
             Try Again
@@ -354,14 +361,16 @@ export default function CurrencyConverter() {
               <span
                 className={`absolute left-4 font-medium ${tc.accent} select-none pointer-events-none`}
               >
-                $
+                {fromSymbol}
               </span>
               <input
                 type="text"
                 inputMode="decimal"
                 value={displayAmount}
                 onChange={handleAmountChange}
-                className="from-to py-4! pl-10! pr-4! font-light! text-2xl!"
+                // Leave room for the symbol, whose width varies ("$", "CHF", "AAVE"…)
+                style={{ paddingLeft: `calc(1.5rem + ${fromSymbol.length}ch)` }}
+                className="from-to py-4! pr-4! font-light! text-2xl!"
                 placeholder="0.00"
               />
             </div>
@@ -436,47 +445,40 @@ export default function CurrencyConverter() {
           <div
             className={`mt-8 ${tc.resultBg} rounded-xl p-6 border ${tc.resultBorder} text-center relative overflow-hidden min-h-30 flex flex-col justify-center`}
           >
-            {loading ? (
+            {!rates ? (
               <div
                 className={`absolute inset-0 flex flex-col items-center justify-center p-6 space-y-4 ${tc.loadingOverlay} backdrop-blur-sm z-10 fade-slide-up`}
               >
                 <div className="w-3/4 h-12 skeleton mx-auto rounded-lg"></div>
                 <div className="w-1/2 h-4 skeleton mx-auto rounded-lg"></div>
               </div>
+            ) : result === null || rate === null ? (
+              <div className="fade-slide-up">
+                <p className="text-white/80 text-base">Rate not available</p>
+                <p className={`mt-1 text-xs ${tc.rateText}`}>
+                  No exchange rate for {fromCurrency} → {toCurrency}. Try another pair.
+                </p>
+              </div>
             ) : (
               <div className="fade-slide-up">
                 <div className="text-4xl sm:text-5xl font-light text-white tracking-tight wrap-break-word">
-                  <span className={`${tc.accent} mr-2`}>
-                    {toCurrency === "USD"
-                      ? "$"
-                      : toCurrency === "EUR"
-                        ? "€"
-                        : toCurrency === "GBP"
-                          ? "£"
-                          : toCurrency === "MXN"
-                            ? "$"
-                            : toCurrency === "CNY"
-                              ? "¥"
-                              : toCurrency === "JPY"
-                                ? "¥"
-                                : toCurrency === "CAD"
-                                  ? "$"
-                                  : ""}
-                  </span>
+                  <span className={`${tc.accent} mr-2`}>{toSymbol}</span>
                   {result.toLocaleString(undefined, {
                     minimumFractionDigits: 2,
                     maximumFractionDigits: 4,
                   })}
                 </div>
 
-                {rates?.date && (
-                  <div
-                    className={`mt-4 text-xs lg:text-sm ${tc.rateText} py-1 px-3 bg-black/60 rounded-full inline-block border ${tc.rateChipBorder}`}
-                  >
-                    Rate {rates.rates[toCurrency]?.toFixed(4) || 1} • Updated{" "}
-                    {rates.date}
-                  </div>
-                )}
+                <div
+                  className={`mt-4 text-xs lg:text-sm ${tc.rateText} py-1 px-3 bg-black/60 rounded-full inline-block border ${tc.rateChipBorder}`}
+                >
+                  Rate{" "}
+                  {rate.toLocaleString(undefined, {
+                    maximumSignificantDigits: 6,
+                  })}{" "}
+                  • Updated {rates.date}
+                  {stale && " • Offline"}
+                </div>
               </div>
             )}
           </div>
@@ -484,18 +486,27 @@ export default function CurrencyConverter() {
           {/* Quick Pairs */}
           <div className="pt-4">
             <div className="flex flex-wrap gap-2 justify-center">
-              {POPULAR_PAIRS.map((pair) => (
-                <button
-                  key={`${pair.from}-${pair.to}`}
-                  onClick={() => {
-                    setFromCurrency(pair.from);
-                    setToCurrency(pair.to);
-                  }}
-                  className={`text-xs px-3 py-1.5 rounded-full border ${tc.pill} transition-colors shadow-sm cursor-pointer`}
-                >
-                  {pair.from} → {pair.to}
-                </button>
-              ))}
+              {POPULAR_PAIRS.map((pair) => {
+                const isActive =
+                  fromCurrency === pair.from && toCurrency === pair.to;
+
+                return (
+                  <button
+                    key={`${pair.from}-${pair.to}`}
+                    type="button"
+                    aria-pressed={isActive}
+                    onClick={() => {
+                      setFromCurrency(pair.from);
+                      setToCurrency(pair.to);
+                    }}
+                    className={`text-xs px-3 py-1.5 rounded-full border cursor-pointer transition-all duration-200 ease-out active:translate-y-px active:shadow-[inset_0_2px_6px_rgba(0,0,0,0.7)] ${
+                      isActive ? tc.pillActive : tc.pill
+                    }`}
+                  >
+                    {pair.from} → {pair.to}
+                  </button>
+                );
+              })}
             </div>
           </div>
         </div>

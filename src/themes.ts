@@ -31,7 +31,8 @@ export interface ThemeClasses {
 
   // Controls
   swapButton: string;    // border + hover border for swap btn
-  pill: string;          // quick-pair pill: full class set
+  pill: string;          // quick-pair pill: normal (not selected)
+  pillActive: string;    // quick-pair pill: selected / pressed
 }
 
 export interface AppTheme {
@@ -81,7 +82,8 @@ export const THEMES: Record<ThemeName, AppTheme> = {
       selectedItem: 'bg-emerald-500/20',
       itemHover: 'hover:border-emerald-300',
       swapButton: 'border-emerald-800 hover:border-emerald-400',
-      pill: 'border-emerald-500/30 text-emerald-300 hover:bg-emerald-500/20 hover:text-emerald-200 bg-emerald-950/50',
+      pill: 'border-emerald-500/30 text-emerald-300 bg-emerald-950/50 shadow-md shadow-black/40 hover:bg-emerald-500/15 hover:text-emerald-200',
+      pillActive: 'border-emerald-400/70 text-emerald-100 bg-emerald-500/25 shadow-[inset_0_2px_6px_rgba(0,0,0,0.7)] translate-y-px',
     },
   },
 
@@ -115,7 +117,8 @@ export const THEMES: Record<ThemeName, AppTheme> = {
       selectedItem: 'bg-blue-500/20',
       itemHover: 'hover:border-blue-300',
       swapButton: 'border-blue-800 hover:border-blue-400',
-      pill: 'border-blue-500/30 text-blue-300 hover:bg-blue-500/20 hover:text-blue-200 bg-blue-950/50',
+      pill: 'border-blue-500/30 text-blue-300 bg-blue-950/50 shadow-md shadow-black/40 hover:bg-blue-500/15 hover:text-blue-200',
+      pillActive: 'border-blue-400/70 text-blue-100 bg-blue-500/25 shadow-[inset_0_2px_6px_rgba(0,0,0,0.7)] translate-y-px',
     },
   },
 
@@ -149,7 +152,8 @@ export const THEMES: Record<ThemeName, AppTheme> = {
       selectedItem: 'bg-rose-500/20',
       itemHover: 'hover:border-rose-300',
       swapButton: 'border-rose-800 hover:border-rose-400',
-      pill: 'border-rose-500/30 text-rose-300 hover:bg-rose-500/20 hover:text-rose-200 bg-rose-950/50',
+      pill: 'border-rose-500/30 text-rose-300 bg-rose-950/50 shadow-md shadow-black/40 hover:bg-rose-500/15 hover:text-rose-200',
+      pillActive: 'border-rose-400/70 text-rose-100 bg-rose-500/25 shadow-[inset_0_2px_6px_rgba(0,0,0,0.7)] translate-y-px',
     },
   },
 
@@ -183,7 +187,8 @@ export const THEMES: Record<ThemeName, AppTheme> = {
       selectedItem: 'bg-violet-500/20',
       itemHover: 'hover:border-violet-300',
       swapButton: 'border-violet-800 hover:border-violet-400',
-      pill: 'border-violet-500/30 text-violet-300 hover:bg-violet-500/20 hover:text-violet-200 bg-violet-950/50',
+      pill: 'border-violet-500/30 text-violet-300 bg-violet-950/50 shadow-md shadow-black/40 hover:bg-violet-500/15 hover:text-violet-200',
+      pillActive: 'border-violet-400/70 text-violet-100 bg-violet-500/25 shadow-[inset_0_2px_6px_rgba(0,0,0,0.7)] translate-y-px',
     },
   },
 };
