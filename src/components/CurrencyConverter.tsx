@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useRef } from 'react';
+import { useState, useEffect, useCallback, useId, useRef } from 'react';
 import type { CurrenciesResponse, RatesResponse } from '../types/currency';
 import { THEMES, DEFAULT_THEME, type ThemeName, type ThemeClasses } from '../themes';
 import {
@@ -9,6 +9,16 @@ import {
   crossRate,
   getCurrencySymbol,
 } from '../lib/rates';
+import {
+  DEFAULT_SEPARATORS,
+  formatAmountInput,
+  formatNumber,
+  formatResult,
+  getCurrencyDecimals,
+  getSeparators,
+  parsePastedAmount,
+  parseTypedAmount,
+} from '../lib/format';
 
 const POPULAR_PAIRS = [
   { from: 'MXN', to: 'USD' },
@@ -18,8 +28,29 @@ const POPULAR_PAIRS = [
   { from: 'JPY', to: 'MXN' },
 ];
 
+const THEME_STORAGE_KEY = 'cc:theme:v1';
+
+function readSavedTheme(): ThemeName | null {
+  try {
+    const saved = localStorage.getItem(THEME_STORAGE_KEY);
+    return saved && Object.hasOwn(THEMES, saved) ? (saved as ThemeName) : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveTheme(name: ThemeName) {
+  try {
+    localStorage.setItem(THEME_STORAGE_KEY, name);
+  } catch {
+    // Storage full or unavailable (private mode): persistence is best-effort.
+  }
+}
+
 // ── Searchable currency combobox ──────────────────────────────────────────────
 interface CurrencySelectProps {
+  /** id of the visible label ("From" / "To") that names this control */
+  labelId: string;
   value: string;
   currencies: CurrenciesResponse;
   onChange: (code: string) => void;
@@ -27,12 +58,19 @@ interface CurrencySelectProps {
   tc: ThemeClasses;
 }
 
-function CurrencySelect({ value, currencies, onChange, align = 'left', tc }: CurrencySelectProps) {
+function CurrencySelect({ labelId, value, currencies, onChange, align = 'left', tc }: CurrencySelectProps) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
   const containerRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLUListElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  // Option highlighted with the keyboard; DOM focus stays in the search input.
+  const [activeIndex, setActiveIndex] = useState(0);
+  const uid = useId();
+  const valueId = `${uid}-value`;
+  const listId = `${uid}-list`;
+  const optionId = (code: string) => `${uid}-option-${code}`;
 
   const entries = Object.entries(currencies); // [code, name][]
 
@@ -60,27 +98,65 @@ function CurrencySelect({ value, currencies, onChange, align = 'left', tc }: Cur
     if (open) setTimeout(() => inputRef.current?.focus(), 10);
   }, [open]);
 
-  function handleSelect(code: string) {
-    onChange(code);
+  // Keep the highlighted option visible while moving with the keyboard
+  useEffect(() => {
+    if (open) listRef.current?.children[activeIndex]?.scrollIntoView({ block: 'nearest' });
+  }, [open, activeIndex]);
+
+  const activeCode = filtered[activeIndex]?.[0];
+
+  function openList() {
+    setActiveIndex(Math.max(0, entries.findIndex(([code]) => code === value)));
+    setOpen(true);
+  }
+
+  function closeList() {
     setOpen(false);
     setQuery('');
+    // The focused input is about to unmount; don't let focus fall back to <body>.
+    triggerRef.current?.focus();
+  }
+
+  function handleSelect(code: string) {
+    onChange(code);
+    closeList();
   }
 
   function handleKeyDown(e: React.KeyboardEvent) {
-    if (e.key === 'Escape') { setOpen(false); setQuery(''); }
+    if (!open) {
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); openList(); }
+      return;
+    }
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      closeList();
+    } else if (e.key === 'Tab') {
+      closeList(); // no preventDefault: Tab continues from the trigger
+    } else if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      setActiveIndex(i => Math.min(i + 1, filtered.length - 1));
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      setActiveIndex(i => Math.max(i - 1, 0));
+    } else if (e.key === 'Enter' && e.target === inputRef.current) {
+      e.preventDefault();
+      if (activeCode) handleSelect(activeCode);
+    }
   }
 
   return (
     <div ref={containerRef} className="relative w-full" onKeyDown={handleKeyDown}>
       {/* Trigger button */}
       <button
+        ref={triggerRef}
         type="button"
-        onClick={() => setOpen(o => !o)}
+        onClick={() => (open ? closeList() : openList())}
         className="from-to currency-select w-full flex items-center justify-between gap-2 text-left"
         aria-haspopup="listbox"
         aria-expanded={open}
+        aria-labelledby={`${labelId} ${valueId}`}
       >
-        <span className="truncate font-semibold tracking-wide">{value}</span>
+        <span id={valueId} className="truncate font-semibold tracking-wide">{value}</span>
       </button>
 
       {/* Dropdown */}
@@ -97,8 +173,15 @@ function CurrencySelect({ value, currencies, onChange, align = 'left', tc }: Cur
               <input
                 ref={inputRef}
                 type="text"
+                role="combobox"
+                aria-label="Search currency"
+                aria-expanded={open}
+                aria-controls={listId}
+                aria-autocomplete="list"
+                aria-activedescendant={activeCode ? optionId(activeCode) : undefined}
+                autoComplete="off"
                 value={query}
-                onChange={e => setQuery(e.target.value)}
+                onChange={e => { setQuery(e.target.value); setActiveIndex(0); }}
                 placeholder="Search currency…"
                 className={`w-full bg-neutral-900/40 border ${tc.searchBorder} rounded-lg py-2 pl-9 pr-3 text-sm text-white ${tc.searchPlaceholder} focus:outline-none ${tc.searchFocus} transition-all`}
               />
@@ -108,19 +191,23 @@ function CurrencySelect({ value, currencies, onChange, align = 'left', tc }: Cur
           {/* List */}
           <ul
             ref={listRef}
+            id={listId}
             role="listbox"
+            aria-labelledby={labelId}
             className="max-h-52 overflow-y-auto py-1 overscroll-contain"
           >
             {filtered.length === 0 ? (
-              <li className={`px-4 py-3 text-sm ${tc.noResults} text-center`}>No results</li>
+              <li role="option" aria-disabled="true" aria-selected={false} className={`px-4 py-3 text-sm ${tc.noResults} text-center`}>No results</li>
             ) : (
-              filtered.map(([code, name]) => (
+              filtered.map(([code, name], index) => (
                 <li
                   key={code}
+                  id={optionId(code)}
                   role="option"
                   aria-selected={code === value}
                   onClick={() => handleSelect(code)}
                   className={`flex items-center gap-3 px-4 py-1.5 cursor-pointer text-xs transition-colors
+                    ${index === activeIndex ? 'ring-1 ring-inset ring-white/60' : ''}
                     ${code === value
                       ? `${tc.selectedItem} text-white`
                       : `border-l border-transparent text-white/70 ${tc.itemHover} hover:text-white`
@@ -150,7 +237,11 @@ export default function CurrencyConverter() {
   const [currencies, setCurrencies] = useState<CurrenciesResponse | null>(null);
   const [rates, setRates] = useState<RatesResponse | null>(null);
 
+  // Plain number text ("1234.5"), independent of how the locale displays it.
   const [amount, setAmount] = useState<string>('');
+  const [separators, setSeparators] = useState(DEFAULT_SEPARATORS);
+  // Read after hydration: the prerendered HTML can't know the visitor's locale.
+  useEffect(() => setSeparators(getSeparators()), []);
   const [fromCurrency, setFromCurrency] = useState('USD');
   const [toCurrency, setToCurrency] = useState('MXN');
 
@@ -164,9 +255,26 @@ export default function CurrencyConverter() {
   const [currentTheme, setCurrentTheme] = useState<ThemeName>(DEFAULT_THEME);
   const [pickerOpen, setPickerOpen] = useState(false);
   const pickerRef = useRef<HTMLDivElement>(null);
+  const pickerTriggerRef = useRef<HTMLButtonElement>(null);
+  const closePicker = () => {
+    setPickerOpen(false);
+    pickerTriggerRef.current?.focus();
+  };
+
+  const uid = useId();
+  const amountId = `${uid}-amount`;
+  const fromLabelId = `${uid}-from`;
+  const toLabelId = `${uid}-to`;
 
   const theme = THEMES[currentTheme];
   const tc = theme.classes;
+
+  // Restore the saved theme after hydration: reading it in useState would not match
+  // the prerendered HTML, which always uses the default theme.
+  useEffect(() => {
+    const saved = readSavedTheme();
+    if (saved) setCurrentTheme(saved);
+  }, []);
 
   // Sync theme to <html> so Astro static components (Footer, badge) can use it.
   // Also set CSS vars globally so elements outside the card wrapper inherit them.
@@ -236,6 +344,16 @@ export default function CurrencyConverter() {
     return () => loadControllerRef.current?.abort();
   }, [loadData]);
 
+  // Re-check rates when the app returns to the foreground (tab or Android resume).
+  // loadData only hits the network if the cache has expired.
+  useEffect(() => {
+    function onVisibilityChange() {
+      if (document.visibilityState === 'visible') loadData();
+    }
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => document.removeEventListener('visibilitychange', onVisibilityChange);
+  }, [loadData]);
+
   const handleSwap = () => {
     setIsSwapping(true);
     setTimeout(() => setIsSwapping(false), 350);
@@ -244,21 +362,22 @@ export default function CurrencyConverter() {
   };
 
   const handleAmountChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    // Strip commas before validating/storing
-    const raw = e.target.value.replace(/,/g, '');
-    if (raw === '' || /^\d*\.?\d*$/.test(raw)) {
-      setAmount(raw);
-    }
+    const parsed = parseTypedAmount(e.target.value, separators);
+    if (parsed !== null) setAmount(parsed);
   };
 
-  // Format the stored raw value with thousands separators for display
-  const displayAmount = amount === ''
-    ? ''
-    : (() => {
-        const [integer, decimal] = amount.split('.');
-        const formattedInteger = integer.replace(/\B(?=(\d{3})+(?!\d))/g, ',');
-        return decimal !== undefined ? `${formattedInteger}.${decimal}` : formattedInteger;
-      })();
+  const handleAmountPaste = (e: React.ClipboardEvent<HTMLInputElement>) => {
+    const { selectionStart, selectionEnd, value } = e.currentTarget;
+    // Pasting into part of a number is a normal edit; only whole numbers are reinterpreted.
+    if (selectionStart !== 0 || selectionEnd !== value.length) return;
+    e.preventDefault();
+    const parsed = parsePastedAmount(e.clipboardData.getData('text'), separators);
+    if (parsed !== null) setAmount(parsed);
+  };
+
+  const displayAmount = formatAmountInput(amount, separators);
+  const fromDecimals = getCurrencyDecimals(fromCurrency).min;
+  const placeholder = fromDecimals ? `0${separators.decimal}${'0'.repeat(fromDecimals)}` : '0';
 
   // Convert
   const parsedAmount = parseFloat(amount) || 0;
@@ -266,6 +385,13 @@ export default function CurrencyConverter() {
   const result = rate === null ? null : parsedAmount * rate;
   const fromSymbol = getCurrencySymbol(fromCurrency);
   const toSymbol = getCurrencySymbol(toCurrency);
+  const formattedResult = result === null ? '' : formatResult(result, toCurrency);
+  // Approximate width in em, used to shrink long results so they fit on one line.
+  // In this font separators are ~0.3em and other glyphs ~0.7em; 0.3em covers the symbol gap.
+  const resultWidthEm = [...toSymbol, ...formattedResult].reduce(
+    (width, char) => width + (/[.,\s'’]/.test(char) ? 0.3 : 0.7),
+    0.3,
+  );
 
   return (
     <div
@@ -283,23 +409,32 @@ export default function CurrencyConverter() {
     >
       {/* Header */}
       <div className="mb-8 text-center text-white relative">
-        <h2 className="text-3xl font-medium tracking-tight mb-2">Converter</h2>
+        <h1 className="text-3xl font-medium tracking-tight mb-2">Converter</h1>
         <p className={`${tc.subtitle} text-sm`}>Real-time exchange rates</p>
 
         {/* ── Theme Picker ────────────────────────────────────────────────── */}
-        <div ref={pickerRef} className="absolute top-0 right-0">
+        <div
+          ref={pickerRef}
+          className="absolute top-0 right-0"
+          onKeyDown={(e) => {
+            if (e.key === 'Escape' && pickerOpen) closePicker();
+          }}
+        >
           <button
+            ref={pickerTriggerRef}
+            type="button"
             onClick={() => setPickerOpen((o) => !o)}
             className="w-7 h-7 rounded-full opacity-80 hover:opacity-100 hover:scale-110 transition-all shadow-lg cursor-pointer"
             style={{ background: theme.preview }}
             aria-label="Change color theme"
+            aria-expanded={pickerOpen}
             title="Change theme"
           />
-          <h1 className="text-white/40 text-sm font-medium">Theme</h1>
+          <p aria-hidden="true" className={`${tc.label} text-sm font-medium`}>Theme</p>
 
           {pickerOpen && (
-            <div className="absolute right-0 mt-2 p-3 rounded-2xl bg-neutral-950/95 backdrop-blur-md border border-white/10 shadow-2xl z-50 min-w-max">
-              <p className="text-white/40 text-[10px] font-semibold uppercase tracking-widest mb-2.5 text-center">
+            <div className={`absolute right-0 mt-2 p-3 rounded-2xl bg-neutral-950/95 backdrop-blur-md border ${tc.dropdownBorder} shadow-2xl ${tc.dropdownShadow} z-50 min-w-max`}>
+              <p className={`${tc.label} text-[10px] font-semibold uppercase tracking-widest mb-2.5 text-center`}>
                 Theme
               </p>
               <div className="flex gap-3">
@@ -308,15 +443,18 @@ export default function CurrencyConverter() {
                     key={name}
                     onClick={() => {
                       setCurrentTheme(name);
-                      setPickerOpen(false);
+                      saveTheme(name);
+                      closePicker();
                     }}
+                    type="button"
+                    aria-pressed={currentTheme === name}
                     className="flex flex-col items-center gap-1.5 group"
                     title={THEMES[name].name}
                   >
                     <span
                       className={`w-7 h-7 rounded-full border-2 block transition-all duration-200 group-hover:scale-110 cursor-pointer ${
                         currentTheme === name
-                          ? "scale-110 shadow-lg"
+                          ? `${tc.accent} border-transparent ring-2 ring-current ring-offset-2 ring-offset-neutral-950`
                           : "border-white/20 group-hover:border-white/50"
                       }`}
                       style={{ background: THEMES[name].preview }}
@@ -324,8 +462,8 @@ export default function CurrencyConverter() {
                     <span
                       className={`text-[9px] font-medium transition-colors ${
                         currentTheme === name
-                          ? "text-white"
-                          : "text-white/40 group-hover:text-white/70"
+                          ? tc.accent
+                          : "text-white/60 group-hover:text-white/80"
                       }`}
                     >
                       {THEMES[name].name}
@@ -339,9 +477,10 @@ export default function CurrencyConverter() {
       </div>
 
       {error ? (
-        <div className="bg-red-500/20 border border-red-500/50 rounded-xl p-4 text-center">
+        <div role="alert" className="bg-red-500/20 border border-red-500/50 rounded-xl p-4 text-center">
           <p className="text-red-200 text-sm mb-3">{error}</p>
           <button
+            type="button"
             onClick={() => loadData(true)}
             className="px-4 py-2 bg-red-500/20 hover:bg-red-500/40 text-red-100 rounded-lg text-sm transition-colors"
           >
@@ -353,6 +492,7 @@ export default function CurrencyConverter() {
           {/* Amount input */}
           <div className="relative">
             <label
+              htmlFor={amountId}
               className={`block text-xs font-semibold ${tc.label} uppercase tracking-wider mb-2`}
             >
               Amount
@@ -364,14 +504,16 @@ export default function CurrencyConverter() {
                 {fromSymbol}
               </span>
               <input
+                id={amountId}
                 type="text"
                 inputMode="decimal"
                 value={displayAmount}
                 onChange={handleAmountChange}
+                onPaste={handleAmountPaste}
                 // Leave room for the symbol, whose width varies ("$", "CHF", "AAVE"…)
                 style={{ paddingLeft: `calc(1.5rem + ${fromSymbol.length}ch)` }}
                 className="from-to py-4! pr-4! font-light! text-2xl!"
-                placeholder="0.00"
+                placeholder={placeholder}
               />
             </div>
           </div>
@@ -379,13 +521,15 @@ export default function CurrencyConverter() {
           <div className="grid grid-cols-[1fr_auto_1fr] items-end gap-3 z-20 relative">
             {/* From */}
             <div className="min-w-0">
-              <label
+              <span
+                id={fromLabelId}
                 className={`block text-xs font-semibold ${tc.label} uppercase tracking-wider mb-2`}
               >
                 From
-              </label>
+              </span>
               {currencies ? (
                 <CurrencySelect
+                  labelId={fromLabelId}
                   value={fromCurrency}
                   currencies={currencies}
                   onChange={setFromCurrency}
@@ -400,6 +544,7 @@ export default function CurrencyConverter() {
             {/* Swap Button */}
             <div className="flex justify-center pb-1">
               <button
+                type="button"
                 onClick={handleSwap}
                 className={`p-3 rounded-full bg-transparent border-2 ${tc.swapButton} cursor-pointer text-white shadow-lg transition-all duration-300 active:scale-90 ${isSwapping ? "swap-spin" : ""}`}
                 aria-label="Swap currencies"
@@ -422,13 +567,15 @@ export default function CurrencyConverter() {
 
             {/* To */}
             <div className="min-w-0">
-              <label
+              <span
+                id={toLabelId}
                 className={`block text-xs font-semibold ${tc.label} uppercase tracking-wider mb-2 text-right`}
               >
                 To
-              </label>
+              </span>
               {currencies ? (
                 <CurrencySelect
+                  labelId={toLabelId}
                   value={toCurrency}
                   currencies={currencies}
                   onChange={setToCurrency}
@@ -443,6 +590,8 @@ export default function CurrencyConverter() {
 
           {/* Result */}
           <div
+            role="status"
+            aria-busy={!rates}
             className={`mt-8 ${tc.resultBg} rounded-xl p-6 border ${tc.resultBorder} text-center relative overflow-hidden min-h-30 flex flex-col justify-center`}
           >
             {!rates ? (
@@ -460,24 +609,33 @@ export default function CurrencyConverter() {
                 </p>
               </div>
             ) : (
-              <div className="fade-slide-up">
-                <div className="text-4xl sm:text-5xl font-light text-white tracking-tight wrap-break-word">
-                  <span className={`${tc.accent} mr-2`}>{toSymbol}</span>
-                  {result.toLocaleString(undefined, {
-                    minimumFractionDigits: 2,
-                    maximumFractionDigits: 4,
-                  })}
+              <div className="fade-slide-up @container">
+                <div
+                  className="font-light text-white tracking-tight leading-tight [--result-max:2.25rem] sm:[--result-max:3rem]"
+                  style={{ fontSize: `clamp(1rem, calc(100cqi / ${resultWidthEm}), var(--result-max))` }}
+                >
+                  <span className="inline-block max-w-full wrap-break-word">
+                    <span className={`${tc.accent} mr-[0.2em]`}>{toSymbol}</span>
+                    {formattedResult}
+                  </span>
+                  {/* "$" is shared by USD, MXN, CAD…; skip when the symbol is already the code */}
+                  {toSymbol !== toCurrency && (
+                    <span className={`${tc.accent} ml-2 text-[max(0.5em,0.875rem)] font-medium`}>{toCurrency}</span>
+                  )}
                 </div>
 
                 <div
-                  className={`mt-4 text-xs lg:text-sm ${tc.rateText} py-1 px-3 bg-black/60 rounded-full inline-block border ${tc.rateChipBorder}`}
+                  className={`mt-4 text-xs lg:text-sm ${tc.rateText} py-1 px-3 bg-black/60 rounded-2xl inline-block border ${tc.rateChipBorder}`}
                 >
-                  Rate{" "}
-                  {rate.toLocaleString(undefined, {
-                    maximumSignificantDigits: 6,
-                  })}{" "}
-                  • Updated {rates.date}
-                  {stale && " • Offline"}
+                  {/* Each part stays whole, so narrow screens only wrap between parts */}
+                  <span className="whitespace-nowrap">
+                    Rate {formatNumber(rate, { maximumSignificantDigits: 6 })} •
+                  </span>{" "}
+                  <span className="whitespace-nowrap">
+                    Updated {rates.date}
+                    {stale && " •"}
+                  </span>
+                  {stale && <> <span className="whitespace-nowrap">Offline</span></>}
                 </div>
               </div>
             )}
